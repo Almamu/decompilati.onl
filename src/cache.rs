@@ -13,8 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use parking_lot::RwLock;
-use tokio::sync::{mpsc, oneshot};
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
 
 use crate::config::Config;
 use crate::util::sha256_hex;
@@ -34,6 +34,24 @@ impl CachedPage {
     }
 }
 
+/// The right to render one key (see `PageCache::render_slot`). Forgets the key once no one else
+/// is waiting for it.
+pub struct RenderSlot {
+    cache: Arc<PageCache>,
+    key: String,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for RenderSlot {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut renders = self.cache.renders.lock();
+        if renders.get(&self.key).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+            renders.remove(&self.key);
+        }
+    }
+}
+
 /// Paths to purge from the edge, and who to tell once that's done.
 struct Purge {
     paths: Vec<String>,
@@ -46,6 +64,9 @@ pub struct PageCache {
     /// the report list), dropped with the page they belong to, with the total size of their
     /// bodies. The edge purges them by the project's cache tag.
     views: RwLock<(HashMap<String, Arc<CachedPage>>, usize)>,
+    /// Keys being rendered right now, so a burst of misses for one page (after a purge, or a
+    /// flood of requests the edge passes through) renders it once while the rest wait.
+    renders: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     purge_tx: mpsc::UnboundedSender<Purge>,
     /// Edge TTL. Long when we can purge Cloudflare, short otherwise.
     edge_ttl: u64,
@@ -57,6 +78,7 @@ impl PageCache {
         let cache = Arc::new(PageCache {
             pages: RwLock::new(HashMap::new()),
             views: RwLock::new((HashMap::new(), 0)),
+            renders: Mutex::new(HashMap::new()),
             purge_tx: tx,
             edge_ttl: if config.cloudflare.is_some() { 30 * 86400 } else { 60 },
         });
@@ -75,6 +97,14 @@ impl PageCache {
             pages.clear();
         }
         pages.insert(key, page);
+    }
+
+    /// Waits until no one else is rendering `key`. Hold the slot while rendering it, then check the
+    /// cache again after taking it: whoever had it before probably stored the page.
+    pub async fn render_slot(self: &Arc<Self>, key: &str) -> RenderSlot {
+        let lock = self.renders.lock().entry(key.to_string()).or_default().clone();
+        let guard = lock.lock_owned().await;
+        RenderSlot { cache: self.clone(), key: key.to_string(), guard: Some(guard) }
     }
 
     pub fn get_view(&self, key: &str) -> Option<Arc<CachedPage>> {

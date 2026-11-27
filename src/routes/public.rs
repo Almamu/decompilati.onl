@@ -29,6 +29,10 @@ where
     if let Some(page) = state.cache.get(&key) {
         return Ok(state.cache.respond(&page, headers));
     }
+    let _slot = state.cache.render_slot(&key).await;
+    if let Some(page) = state.cache.get(&key) {
+        return Ok(state.cache.respond(&page, headers));
+    }
     let page = render().await?;
     state.cache.put(key, page.clone());
     Ok(state.cache.respond(&page, headers))
@@ -358,6 +362,10 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = AppResult<Arc<CachedPage>>>,
 {
+    if let Some(page) = state.cache.get_view(&key) {
+        return Ok(state.cache.respond_view(&page, headers, slug));
+    }
+    let _slot = state.cache.render_slot(&key).await;
     if let Some(page) = state.cache.get_view(&key) {
         return Ok(state.cache.respond_view(&page, headers, slug));
     }

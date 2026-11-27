@@ -18,14 +18,17 @@ mod sqlite_import;
 mod util;
 mod views;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request},
     http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
+use tokio::sync::Semaphore;
 use tower_http::{
     compression::CompressionLayer, set_header::SetResponseHeaderLayer,
     timeout::TimeoutLayer, trace::TraceLayer,
@@ -33,6 +36,24 @@ use tower_http::{
 use tracing_subscriber::EnvFilter;
 
 use crate::{app::AppState, routes::{api, dashboard, public}};
+
+/// Requests handled at once. Pages are served from memory in a few milliseconds, so this is only
+/// reached in a flood the edge passes through (random query strings make every request a cache
+/// miss). Beyond it, requests get a 503 right away instead of piling up connections until the
+/// process runs out of file descriptors.
+const MAX_IN_FLIGHT: usize = 256;
+
+async fn shed(slots: Arc<Semaphore>, req: Request, next: Next) -> Response {
+    match slots.try_acquire_owned() {
+        Ok(_permit) => next.run(req).await,
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5"), (header::CACHE_CONTROL, "no-store")],
+            "The site is busy, try again in a few seconds.\n",
+        )
+            .into_response(),
+    }
+}
 
 fn router(state: AppState) -> Router {
     let public = Router::new()
@@ -120,6 +141,10 @@ fn router(state: AppState) -> Router {
             ),
         ))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(30)))
+        .layer({
+            let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+            middleware::from_fn(move |req, next| shed(slots.clone(), req, next))
+        })
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

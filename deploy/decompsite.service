@@ -9,7 +9,10 @@ User=decompsite
 Group=decompsite
 EnvironmentFile=/etc/decompsite.env
 ExecStart=/usr/local/bin/decompsite
-Restart=on-failure
+Restart=always
+RestartSec=2
+# Every connection from the proxy holds a descriptor; the default of 1024 runs out in a flood.
+LimitNOFILE=65536
 StateDirectory=decompsite
 NoNewPrivileges=true
 ProtectSystem=strict
